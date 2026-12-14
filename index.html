@@ -9,13 +9,13 @@ canvas{width:100%;height:100%;object-fit:contain;display:block}
 <canvas id="out" width="1280" height="720"></canvas>
 <div id="ui"><div id="msg">Klik "Mulai kamera"</div>
 <button id="start">Mulai kamera</button>
-<div style="margin-top:6px">🤛 Kepal tangan = layar retak (atau tombol <b>2</b>) · 😮 Buka mulut = api (atau tahan <b>1</b>) · ✋ Telapak terbuka = beku (atau tahan <b>3</b>) · <b>M</b> cermin · <b>H</b> sembunyikan tulisan</div></div>
+<div style="margin-top:6px">🤛 Kepal tangan = layar retak (atau tombol <b>2</b>) · ☝️ Tunjuk 1 jari = lingkaran sihir berputar di ujung jari (atau tahan <b>1</b>) · ✋ Telapak terbuka = beku (atau tahan <b>3</b>) · <b>M</b> cermin · <b>H</b> sembunyikan tulisan</div></div>
 <script type="module">
 const W=1280,H=720,$=id=>document.getElementById(id),out=$('out'),ctx=out.getContext('2d'),video=document.createElement('video');
 video.muted=true;video.playsInline=true;
-let mirror=true,hands,face,audio,keys={},fistT=0,palmT=0,mouthT=0,lastCrack=-9,frz=0,shake=0,flash=0,hand=null,mouth=null,lastDetect=0,lastTs=0;
-let fire=[],snow=[],cracks=[],rings=[],tracked={fist:false,palm:false,mouth:false};
-const MAX_FIRE=350,msg=t=>$('msg').textContent=t,R=Math.random;
+let mirror=true,hands,audio,keys={},fistT=0,palmT=0,pointT=0,spin=0,pw=0,tip=null,lastCrack=-9,frz=0,shake=0,flash=0,hand=null,lastDetect=0,lastTs=0;
+let sparks=[],snow=[],cracks=[],rings=[],tracked={fist:false,palm:false,point:false},rawTip=null;
+const MAX_SPARK=300,msg=t=>$('msg').textContent=t,R=Math.random;
 // ubah koordinat landmark (0..1) ke koordinat kanvas, sama persis dengan cara video digambar (cover + cermin)
 const pt=p=>{const vw=video.videoWidth,vh=video.videoHeight,s=Math.max(W/vw,H/vh),x=(W-vw*s)/2+p.x*vw*s;return{x:mirror?W-x:x,y:(H-vh*s)/2+p.y*vh*s}};
 const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
@@ -31,12 +31,8 @@ async function start(){
   try{
     const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14',v=await import(base+'/vision_bundle.mjs'),
     files=await v.FilesetResolver.forVisionTasks(base+'/wasm'),m='https://storage.googleapis.com/mediapipe-models/';
-    const [h,f]=await Promise.all([
-      v.HandLandmarker.createFromOptions(files,{baseOptions:{modelAssetPath:m+'hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'},runningMode:'VIDEO',numHands:1,minHandDetectionConfidence:.5,minTrackingConfidence:.5}),
-      v.FaceLandmarker.createFromOptions(files,{baseOptions:{modelAssetPath:m+'face_landmarker/face_landmarker/float16/1/face_landmarker.task'},runningMode:'VIDEO',numFaces:1,outputFaceBlendshapes:true})
-    ]);
-    hands=h;face=f;
-    msg('Siap! Kepal / buka mulut / telapak ke kamera');
+    hands=await v.HandLandmarker.createFromOptions(files,{baseOptions:{modelAssetPath:m+'hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'},runningMode:'VIDEO',numHands:1,minHandDetectionConfidence:.5,minTrackingConfidence:.5});
+    msg('Siap! Kepal / tunjuk 1 jari / telapak ke kamera');
   }catch(e){console.error(e);msg('Deteksi gagal dimuat. Tombol 1/2/3 tetap bisa dipakai.')}
 }
 
@@ -62,7 +58,7 @@ function crack(x,y){
 }
 
 function detect(now){
-  if(!hands||!face||now-lastDetect<40)return;lastDetect=now;
+  if(!hands||now-lastDetect<40)return;lastDetect=now;
   const ts=Math.max(now,lastTs+1);lastTs=ts; // timestamp MediaPipe wajib selalu naik
   try{
     const h=hands.detectForVideo(video,ts).landmarks[0];
@@ -72,13 +68,10 @@ function detect(now){
       const open=tips.filter(([t,p])=>dist(P[t],w)>dist(P[p],w)*1.15).length;
       hand={x:(w.x+P[9].x)/2,y:(w.y+P[9].y)/2};
       tracked.fist=curled>=4;tracked.palm=open>=4&&dist(P[4],P[17])>size*.9;
-    }else{tracked.fist=tracked.palm=false;hand=null}
-    const r=face.detectForVideo(video,ts),f=r.faceLandmarks[0];
-    if(f){const up=pt(f[13]),lo=pt(f[14]),fh=dist(pt(f[10]),pt(f[152]));
-      mouth={x:(up.x+lo.x)/2,y:(up.y+lo.y)/2};
-      const jaw=r.faceBlendshapes?.[0]?.categories.find(c=>c.categoryName==='jawOpen')?.score;
-      tracked.mouth=jaw!=null?jaw>.35:dist(up,lo)/fh>.07;
-    }else{tracked.mouth=false;mouth=null}
+      // tunjuk 1 jari: telunjuk lurus, tiga jari lain menekuk
+      tracked.point=dist(P[8],w)>dist(P[6],w)*1.15&&tips.slice(1).every(([t,p])=>dist(P[t],w)<dist(P[p],w)*1.05);
+      rawTip=P[8];
+    }else{tracked.fist=tracked.palm=tracked.point=false;hand=null;rawTip=null}
   }catch(e){console.error(e)}
 }
 
@@ -87,9 +80,11 @@ function loop(now){
   requestAnimationFrame(loop);const dt=Math.min(.05,(now-prev)/1000);prev=now;
   if(video.readyState<2||!video.videoWidth)return;
   detect(now);
-  fistT=tracked.fist?fistT+dt:0;palmT=tracked.palm?palmT+dt:0;mouthT=tracked.mouth?mouthT+dt:0;
-  const wantFire=keys['1']||mouthT>.12,wantPalm=keys['3']||palmT>.35;
+  fistT=tracked.fist?fistT+dt:0;palmT=tracked.palm?palmT+dt:0;pointT=tracked.point?pointT+dt:0;
+  const wantSpin=keys['1']||pointT>.15,wantPalm=keys['3']||palmT>.35;
   if((keys['2']||fistT>.3)&&now/1000-lastCrack>1.8){lastCrack=now/1000;const c=hand||{x:W/2,y:H/2};crack(c.x,c.y)}
+  pw+=((wantSpin?1:0)-pw)*Math.min(1,dt*(wantSpin?6:3));spin+=dt*(2+pw*6);
+  if(rawTip)tip=tip?{x:tip.x+(rawTip.x-tip.x)*Math.min(1,dt*18),y:tip.y+(rawTip.y-tip.y)*Math.min(1,dt*18)}:{...rawTip};
   frz+=((wantPalm?1:0)-frz)*Math.min(1,dt*3);shake=Math.max(0,shake-dt);flash=Math.max(0,flash-dt*3);
 
   // satu offset guncangan untuk video DAN efek, supaya retakan menempel di gambar
@@ -103,16 +98,34 @@ function loop(now){
   ctx.restore();
   ctx.save();ctx.filter='none';ctx.translate(sx,sy);
 
-  // api
-  if(wantFire){const m=mouth||{x:W/2,y:H*.45};
-    for(let i=0;i<8&&fire.length<MAX_FIRE;i++)fire.push({x:m.x+(R()-.5)*14,y:m.y,vx:(R()-.5)*260,vy:-120-R()*380,s:14+R()*22,age:0,life:.5+R()*.5})}
+  // lingkaran sihir berputar di ujung jari
+  const c=tip||{x:W/2,y:H*.45};
+  if(wantSpin)for(let i=0;i<5&&sparks.length<MAX_SPARK;i++){const a=R()*Math.PI*2,rr=55+R()*25,v=180+R()*160;
+    sparks.push({x:c.x+Math.cos(a)*rr,y:c.y+Math.sin(a)*rr,vx:-Math.sin(a)*v+Math.cos(a)*40,vy:Math.cos(a)*v+Math.sin(a)*40,age:0,life:.4+R()*.5,s:1.5+R()*2.5})}
   ctx.globalCompositeOperation='lighter';
-  for(const p of fire){p.age+=dt;p.x+=p.vx*dt;p.y+=p.vy*dt;p.vy-=80*dt}
-  fire=fire.filter(p=>p.age<p.life);
-  for(const p of fire){const t=p.age/p.life,r=p.s*(1-t*.5);
-    const g=ctx.createRadialGradient(p.x,p.y,0,p.x,p.y,r);
-    g.addColorStop(0,`rgba(255,${230-170*t|0},${90-90*t|0},${.75*(1-t)})`);g.addColorStop(1,'rgba(255,60,0,0)');
-    ctx.fillStyle=g;ctx.fillRect(p.x-r,p.y-r,r*2,r*2)}
+  for(const p of sparks){p.age+=dt;const px=p.x,py=p.y;p.x+=p.vx*dt;p.y+=p.vy*dt;p.vx*=.96;p.vy*=.96;p.px=px;p.py=py}
+  sparks=sparks.filter(p=>p.age<p.life);
+  for(const p of sparks){const t=p.age/p.life;ctx.strokeStyle=`rgba(255,${200-80*t|0},60,${1-t})`;ctx.lineWidth=p.s;ctx.lineCap='round';
+    ctx.beginPath();ctx.moveTo(p.px,p.py);ctx.lineTo(p.x,p.y);ctx.stroke()}
+  if(pw>.02){
+    ctx.save();ctx.translate(c.x,c.y);const sc=.6+.4*pw;ctx.scale(sc,sc);ctx.globalAlpha=pw;
+    const g=ctx.createRadialGradient(0,0,0,0,0,110);g.addColorStop(0,'rgba(255,200,80,.55)');g.addColorStop(1,'rgba(255,120,0,0)');
+    ctx.fillStyle=g;ctx.beginPath();ctx.arc(0,0,110,0,Math.PI*2);ctx.fill();
+    ctx.strokeStyle='rgba(255,190,70,.95)';ctx.shadowColor='#ffa020';ctx.shadowBlur=18;
+    // cincin luar + tanda
+    ctx.save();ctx.rotate(spin);ctx.lineWidth=3;ctx.beginPath();ctx.arc(0,0,92,0,Math.PI*2);ctx.stroke();
+    ctx.lineWidth=1.5;ctx.beginPath();ctx.arc(0,0,80,0,Math.PI*2);ctx.stroke();
+    for(let i=0;i<24;i++){const a=i/24*Math.PI*2,l=i%3?6:12;ctx.beginPath();ctx.moveTo(Math.cos(a)*80,Math.sin(a)*80);ctx.lineTo(Math.cos(a)*(80-l),Math.sin(a)*(80-l));ctx.stroke()}
+    for(let i=0;i<8;i++){const a=i/8*Math.PI*2;ctx.beginPath();ctx.arc(Math.cos(a)*86,Math.sin(a)*86,3,0,Math.PI*2);ctx.fillStyle='#ffd27a';ctx.fill()}
+    ctx.restore();
+    // cincin dalam berlawanan arah + bintang
+    ctx.save();ctx.rotate(-spin*1.6);ctx.lineWidth=2;ctx.beginPath();ctx.arc(0,0,58,0,Math.PI*2);ctx.stroke();
+    for(const off of [0,Math.PI/4]){ctx.beginPath();for(let i=0;i<4;i++){const a=off+i/4*Math.PI*2;i?ctx.lineTo(Math.cos(a)*58,Math.sin(a)*58):ctx.moveTo(Math.cos(a)*58,Math.sin(a)*58)}ctx.closePath();ctx.stroke()}
+    ctx.restore();
+    ctx.save();ctx.rotate(spin*2.4);ctx.lineWidth=2;ctx.beginPath();ctx.arc(0,0,26,0,Math.PI*2);ctx.stroke();
+    ctx.beginPath();for(let i=0;i<=5;i++){const a=i*4/5*Math.PI;i?ctx.lineTo(Math.cos(a)*26,Math.sin(a)*26):ctx.moveTo(26,0)}ctx.stroke();ctx.restore();
+    ctx.restore();
+  }
   ctx.globalCompositeOperation='source-over';
 
   // beku
